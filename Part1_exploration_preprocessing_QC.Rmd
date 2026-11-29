@@ -59,9 +59,13 @@ We follow the order recommended in lesson 2: **inspect the data → handle missi
 *What: load the packages and set the paths. Why: all later steps use them; change only `data_dir` on your own computer.*
 
 ```{r packages}
+install.packages("BiocManager")
+BiocManager::install("ComplexHeatmap")
+
 library(tidyverse)       # data wrangling and ggplot2
 library(ggpubr)          # QQ plots and arranging plots
 library(ComplexHeatmap)  # correlation heatmap
+
 
 theme_set(theme_classic())
 ```
@@ -69,7 +73,7 @@ theme_set(theme_classic())
 Change `data_dir` to the folder that contains the two csv files on your own computer. All other paths are built from it.
 
 ```{r paths}
-data_dir <- "C:/Users/achil/Documents/GitHub/GroupProject_LargeScale/data" 
+data_dir <- "C:/Users/victo/OneDrive - UGent/Documenten/Ugent victoria/large schale analysis for biomedical data/GROUPPROJECT/data"
 
 # Folder for the preprocessed data and tables (created if it does not exist)
 output_dir <- file.path(data_dir, "output")
@@ -89,21 +93,27 @@ Two files were provided:
 
 ```{r load}
 nhanes_raw <- read_csv(file.path(data_dir, "NHANES_20212023_merged_filtered 1.csv"),
-                       guess_max = 12000, show_col_types = FALSE)
+                       guess_max = 12000, show_col_types = FALSE)  
 codebook <- read_csv(file.path(data_dir, "NHANES_20212023_codebook_filtered 1.csv"),
                      locale = locale(encoding = "latin1"), show_col_types = FALSE)
 
 dim(nhanes_raw)
+#11933 rijen en 486 kolommen
 dim(codebook)
+#486 rijen en 4 kolommen
 
 # Does the codebook describe exactly the columns of the data, in the same order?
 all(colnames(nhanes_raw) == codebook$variable)
+#uitkomst: TRUE
 
 # Is every participant present only once?
 anyDuplicated(nhanes_raw$SEQN) == 0
+#uitkomst: TRUE
+
 
 # Parsing problems, e.g. text in a numeric column or a wrong decimal separator
 nrow(problems(nhanes_raw))
+#uitkomst: 0
 ```
 
 Before any analysis, lesson 2 recommends checking how the file is built. The data are comma-separated with a dot as decimal separator, every participant has a unique identifier (`SEQN`), and `read_csv()` reports no parsing problems, so no column contains text where a number is expected. Missing values are stored as empty fields, which `read_csv()` converts to `NA`. However, NHANES also uses numeric codes for "refused" and "don't know" (e.g. 7/9, 77/99), which R does not recognise as missing; we recode them in step 1.4.
@@ -229,6 +239,7 @@ In the questionnaire and demographic variables, NHANES uses codes such as 7/77/7
 table(nhanes$DMDEDUC2, useNA = "ifany")
 table(nhanes$ALQ130, useNA = "ifany")
 ```
+#wat je hier doet is even kijken waar de special codes zitten -> de waarden 1-5 zijn logisch maar dan zijn er 4 mensen met waarde 9 wat een special code is, zelfde met de 777 en 999
 
 ```{r special-codes}
 special_codes <- list(
