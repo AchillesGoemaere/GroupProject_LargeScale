@@ -165,7 +165,6 @@ type_tbl <- codebook %>%
 
 table(type_tbl$type, type_tbl$component)
 
-table(type_tbl$type, type_tbl$component)
 # Variables without any information
 type_tbl %>% filter(type == "constant or empty") %>% select(variable, label, n_values)
 ```
