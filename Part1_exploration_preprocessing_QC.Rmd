@@ -278,7 +278,7 @@ Two variables are top-coded for privacy reasons. These are not errors, but they 
 #Checks how many people have been top-coded in RIDAGEYR
 sum(nhanes$RIDAGEYR == 80)
 
-#Checks how many people have been top-coded in INDFMPIR
+#Checks how many people have been top-coded in INDFM
 sum(nhanes$INDFMPIR == 5, na.rm = TRUE)
 ```
 
