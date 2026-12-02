@@ -1068,6 +1068,7 @@ We save the following files in the `output` folder for the next parts:
 A table with the selected features and their transformation is saved as `lab_features.csv`.
 
 ```{r save}
+
 clinical_vars <- c("SEQN", "sex", "RIDAGEYR", "age_group", "race_eth", "education",
                    "INDFMPIR", "exam_period", "exam_session",
                    "BMXWT", "BMXHT", "BMXBMI", "bmi_cat", "obese", "BMXWAIST",
