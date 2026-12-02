@@ -65,6 +65,7 @@ BiocManager::install("ComplexHeatmap")
 library(tidyverse)       # data wrangling and ggplot2
 library(ggpubr)          # QQ plots and arranging plots
 library(ComplexHeatmap)  # correlation heatmap
+library(readr)           # reading in files
 
 
 theme_set(theme_classic())
@@ -73,7 +74,7 @@ theme_set(theme_classic())
 Change `data_dir` to the folder that contains the two csv files on your own computer. All other paths are built from it.
 
 ```{r paths}
-data_dir <- "C:/Users/victo/OneDrive - UGent/Documenten/Ugent victoria/large schale analysis for biomedical data/GROUPPROJECT/data"
+data_dir <- "D:/LSA3/data"
 
 # Folder for the preprocessed data and tables (created if it does not exist)
 output_dir <- file.path(data_dir, "output")
@@ -272,6 +273,15 @@ Two variables are top-coded for privacy reasons. These are not errors, but they 
 
 - `RIDAGEYR` = 80 means "80 years or older" (`r sum(nhanes$RIDAGEYR == 80)` participants);
 - `INDFMPIR` = 5 means "income at least 5 times the poverty level" (`r sum(nhanes$INDFMPIR == 5, na.rm = TRUE)` participants).
+
+```{r}
+#Checks how many people have been top-coded in RIDAGEYR
+sum(nhanes$RIDAGEYR == 80)
+
+#Checks how many people have been top-coded in INDFMPIR
+sum(nhanes$INDFMPIR == 5, na.rm = TRUE)
+```
+
 
 We keep these participants, with their top-coded value:
 
