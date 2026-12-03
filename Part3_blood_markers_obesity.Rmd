@@ -146,6 +146,10 @@ markers %>% count(system)
 d3 <- nhanes %>%
   filter(!is.na(obese), !is.na(smoker)) %>%
   filter(if_all(all_of(markers$variable), ~ !is.na(.x)))
+  filter(if_all(all_of(markers$variable), ~ !is.na(.x))) %>%
+  # ratio so that this notebook also works with an older nhanes_clean.rds
+  mutate(income_cat = cut(INDFMPIR, breaks = c(0, 1.3, 3.5, Inf), right = FALSE,
+                          labels = c("<1.3", "1.3-3.5", ">=3.5")))
 
 nrow(d3)               # 5,190 participants
 d3 %>% count(obese)
