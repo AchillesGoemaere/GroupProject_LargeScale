@@ -1,0 +1,482 @@
+---
+title: "LSABD group project – Part 3: which blood markers differ between obese and non-obese adults?"
+author: "Group ..."
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: false
+    code_folding: show
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 8, fig.height = 5)
+```
+
+# Aim of this notebook
+
+This notebook carries out **part 3** of the project plan (steps 3.1–3.9). It starts from the preprocessed data of part 1 (`nhanes_clean.rds`) and tests many features at the same time, with a correction for multiple testing.
+
+**Research question (RQ2).** Which of 20 a priori selected blood markers differ between obese and non-obese adults, after adjustment for age, sex, race/ethnicity and smoking?
+
+**Hypothesis (H2).** Obesity is associated with an unfavourable glucose, lipid, liver and inflammation profile, independent of age, sex, race/ethnicity and smoking.
+
+## How part 3 differs from part 2
+
+| | Part 2 | Part 3 |
+|---|---|---|
+| Question | one marker (CRP), one specific question: does the effect of obesity differ between men and women? | 20 markers: which of them differ between obese and non-obese adults? |
+| Model | one model with an interaction term | the same model 20 times, once per marker, without interaction |
+| Main challenge | interpreting an interaction | **multiple testing**: with 20 tests, some can be significant by chance |
+| Comparable to | a classical clinical study | a differential expression analysis (DEA practical, lesson 3) |
+
+CRP was the outcome of part 2, so it is **not** one of the 20 markers here; it was replaced by the platelet count (part 1, step 1.7).
+
+## Steps of this notebook
+
+| Step | What | Why |
+|---|---|---|
+| 3.1 | Fix the 20 markers with their expected direction | Choice made in advance on the basis of biology, not of the results (label-independent) |
+| 3.2 | Analysis group | All 20 tests on the same participants, so they are comparable |
+| 3.3 | One model per marker | One contrast (obese vs not obese), adjusted for confounders |
+| 3.4 | Extract only the obesity effect | Only that effect is the hypothesis; the covariates are a correction |
+| 3.5 | Multiple testing correction | 20 tests give a 64% chance of at least one false positive without correction |
+| 3.6 | Check the model assumptions | Lesson 3; are the p-values trustworthy? |
+| 3.7 | Volcano plot and forest plot | Show significance and effect size together |
+| 3.8 | Sensitivity analyses | Do the results depend on one of our choices? |
+| 3.9 | Interpretation | Significance and effect size, per system, compared with the literature |
+
+## The model and the role of each variable
+
+For each of the 20 markers we fit the same **linear regression**:
+
+`log2(marker) ~ obese + age + sex + race/ethnicity + smoking`
+
+| Variable | Role | Why |
+|---|---|---|
+| log2(marker) | **outcome** (20 times a different one) | Continuous blood value. Log2 so that the result is a % difference that can be compared across markers (step 3.3). |
+| obese (BMI ≥ 30, yes/no) | **explanatory variable of interest** | The only coefficient we test and correct for multiple testing. |
+| age, sex | **confounders** (correction) | They dominate the blood profile (part 1, PCA: PC1 = age, PC2 = sex) and are related to obesity. |
+| race/ethnicity | **confounder** (correction) | Both obesity and several markers (e.g. vitamin D, HbA1c) differ between ethnic groups. |
+| smoking (cotinine ≥ 3 ng/mL) | **confounder** (correction) | Smoking affects white blood cells, HDL and other markers, and is related to body weight. |
+
+**Multivariable versus multiple testing.** These are two different things. *Multivariable* means that each model contains several explanatory variables (here: obesity and four confounders). *Multiple testing* means that we perform many tests (here: 20, one per marker). The confounders are not tested themselves: each model gives one p-value of interest, that of obesity, so the correction for multiple testing is done over 20 p-values.
+
+**Why no interaction with sex here?** In part 2 we asked specifically whether the effect differs between men and women. Here the question is *which* markers differ; adding interactions would double the number of tests and make the analysis much harder to interpret. Sex is therefore only a correction.
+
+## How to read the results: % difference
+
+As in part 2, each coefficient *b* of obesity is a difference on the log2 scale. Here we express it as a **percentage difference**: (2^b − 1) × 100%. For example, *b* = 0.38 means 2^0.38 = 1.30, i.e. a 30% higher value in obese adults than in non-obese adults of the same age, sex, race/ethnicity and smoking status. A negative percentage means a lower value in obese adults.
+
+# Step 0: setup
+
+*What: load the packages and set the paths. Why: all later steps use them; change only `data_dir` on your own computer.*
+
+```{r packages}
+library(tidyverse)   # data wrangling and ggplot2
+library(ggpubr)      # arranging plots
+library(ggrepel)     # labels in the volcano plot that do not overlap: install.packages("ggrepel") if needed
+# Also used (no library() needed): broom (tidy model tables, installed with tidyverse)
+# and car (variance inflation factor): install.packages("car") if needed.
+
+theme_set(theme_classic())
+```
+
+Use the same `data_dir` as in part 1. The preprocessed data are read from the `output` folder that part 1 created.
+
+```{r paths}
+data_dir <- "C:/Users/achil/OneDrive/Documenten/AJ 2026-2027/Semester 1/Large Scale Analysis of Biomedical Data/Group Project"
+output_dir <- file.path(data_dir, "output")
+
+nhanes <- readRDS(file.path(output_dir, "nhanes_clean.rds"))
+dim(nhanes)
+```
+
+# Step 3.1: the 20 markers and their expected direction
+
+*What: fix the 20 markers, the physiological system they belong to, and the direction we expect from the literature. Why: the selection is made in advance on the basis of biology, without looking at the results. This keeps the multiple testing correction honest (label-independent selection) and lets us check H2 afterwards.*
+
+The 20 markers cover the systems that are known to be affected by obesity (metabolic syndrome, fatty liver, low-grade inflammation, kidney damage, hormones and micronutrients). They are all among the 101 laboratory features that passed the filters of part 1 (step 1.8).
+
+```{r markers}
+markers <- tribble(
+  ~variable,  ~marker,                          ~system,          ~expected,
+  "LBXGH",    "HbA1c (%)",                      "Glucose",        "higher",
+  "LBXSGL",   "Glucose (mg/dL)",                "Glucose",        "higher",
+  "LBDHDD",   "HDL cholesterol (mg/dL)",        "Lipids",         "lower",
+  "LBXSTR",   "Triglycerides (mg/dL)",          "Lipids",         "higher",
+  "LBXTC",    "Total cholesterol (mg/dL)",      "Lipids",         "no difference",
+  "LBXSUA",   "Uric acid (mg/dL)",              "Metabolic",      "higher",
+  "LBXMAGN",  "Magnesium (mg/dL)",              "Metabolic",      "lower",
+  "LBXSATSI", "ALT (U/L)",                      "Liver",          "higher",
+  "LBXSASSI", "AST (U/L)",                      "Liver",          "higher",
+  "LBXSGTSI", "GGT (U/L)",                      "Liver",          "higher",
+  "LBXSAL",   "Albumin (g/dL)",                 "Liver",          "lower",
+  "LBXPLTSI", "Platelets (1000 cells/uL)",      "Inflammation",   "higher",
+  "LBXWBCSI", "White blood cells (1000 cells/uL)", "Inflammation", "higher",
+  "LBDNENO",  "Neutrophils (1000 cells/uL)",    "Inflammation",   "higher",
+  "LBXSCR",   "Creatinine (mg/dL)",             "Kidney",         "no difference",
+  "URDACT",   "Urine albumin/creatinine (mg/g)", "Kidney",        "higher",
+  "LBXSBU",   "Blood urea nitrogen (mg/dL)",    "Kidney",         "no difference",
+  "LBXSHBG",  "SHBG (nmol/L)",                  "Hormonal",       "lower",
+  "LBXVIDMS", "Vitamin D (nmol/L)",             "Vitamins and iron", "lower",
+  "LBXSIR",   "Iron (ug/dL)",                   "Vitamins and iron", "lower")
+
+markers %>% count(system)
+```
+
+**Why these expectations?**
+
+- **Glucose:** obesity causes insulin resistance, so glucose and HbA1c rise.
+- **Lipids:** insulin resistance raises triglycerides and lowers HDL ("atherogenic dyslipidaemia"); total cholesterol is only weakly related to obesity.
+- **Metabolic:** uric acid rises (more production and less excretion with insulin resistance); magnesium tends to be lower.
+- **Liver:** fat accumulation in the liver (fatty liver disease) raises the liver enzymes ALT, AST and GGT; albumin is slightly lower with inflammation.
+- **Inflammation:** fat tissue produces inflammatory signals, which raise white blood cells, neutrophils and platelets.
+- **Kidney:** obesity damages the small blood vessels of the kidney, which shows as more albumin in the urine; creatinine and urea are not expected to change in people with normal kidney function.
+- **Hormonal:** high insulin suppresses the production of SHBG in the liver.
+- **Vitamins and iron:** vitamin D is stored in fat tissue (so less is in the blood); iron is lower because inflammation blocks iron uptake (via hepcidin).
+
+# Step 3.2: analysis group
+
+*What: select the participants with all 20 markers and all covariates. Why: if every marker were tested on a different group of people, differences between markers could be caused by differences between groups. With the same participants for all 20 tests, the results are directly comparable (lesson 2).*
+
+```{r analysis-group}
+d3 <- nhanes %>%
+  filter(!is.na(obese), !is.na(smoker)) %>%
+  filter(if_all(all_of(markers$variable), ~ !is.na(.x)))
+
+nrow(d3)               # 5,190 participants
+d3 %>% count(obese)
+d3 %>% count(sex)
+
+# All markers are > 0, so log2() can be used without an offset
+d3 %>% summarise(across(all_of(markers$variable), min)) %>%
+  pivot_longer(everything(), names_to = "variable", values_to = "minimum")
+```
+
+**Interpretation.** 5,190 adults have all 20 markers and all covariates, of whom 2,137 are obese (41.2%). In part 1 (step 1.7, check 2) we showed that the 739 excluded adults are very similar to the complete cases in age, sex and obesity (41.2% vs 40.9% obese), so a complete-case analysis is acceptable.
+
+# Step 3.3: one model per marker
+
+*What: fit the same linear model for each of the 20 markers. Why: one contrast (obese vs not obese), adjusted for the confounders that influence both obesity and the blood values.*
+
+**Why log2 for all 20 markers?** In part 1 only markers with a skewness > 1 were log2-transformed (14 of these 20). Here we deliberately log2-transform all 20, for two reasons:
+
+1. The effect of every marker becomes a **% difference**, which can be compared directly between markers with very different units (e.g. platelets around 250, magnesium around 2). This is needed for the volcano and forest plots.
+2. For the 6 roughly symmetric markers (total cholesterol, uric acid, magnesium, albumin, platelets, iron), the log2 transformation hardly changes the shape of the distribution, so it does no harm.
+
+We therefore start from the values on the **original** scale in `nhanes_clean.rds` and take log2 ourselves.
+
+**How the code works.** We put the data in long format (one row per participant per marker), group by marker, and fit one `lm()` per group. `broom::tidy()` turns each model into a table, so the 20 models end up in one table. Because we will repeat this in the sensitivity analyses (step 3.8) with other choices, we write it as a function.
+
+```{r test-function}
+# Fit log2(marker) ~ exposure + covariates for each of the 20 markers, and
+# return the effect of the exposure (obesity) per marker
+test_markers <- function(data, exposure = "obese",
+                         covariates = c("RIDAGEYR", "sex", "race_eth", "smoker")) {
+  model_formula <- reformulate(c(exposure, covariates), response = "log2_value")
+
+  data %>%
+    pivot_longer(all_of(markers$variable), names_to = "variable", values_to = "value") %>%
+    mutate(log2_value = log2(value)) %>%
+    group_by(variable) %>%
+    group_modify(~ {
+      model <- lm(model_formula, data = .x)
+      broom::tidy(model, conf.int = TRUE) %>% mutate(n = nobs(model))
+    }) %>%
+    ungroup() %>%
+    # Step 3.4: keep only the coefficient of the exposure, not those of the covariates
+    filter(str_starts(term, exposure)) %>%
+    transmute(variable, n,
+              coefficient = estimate,
+              pct_diff    = (2^estimate - 1) * 100,
+              pct_low     = (2^conf.low - 1) * 100,
+              pct_high    = (2^conf.high - 1) * 100,
+              p_value     = p.value) %>%
+    # Step 3.5: correction for multiple testing over the 20 p-values
+    mutate(p_bh         = p.adjust(p_value, method = "BH"),
+           p_bonferroni = p.adjust(p_value, method = "bonferroni")) %>%
+    left_join(markers, by = "variable")
+}
+```
+
+To show what happens inside the function, here is the model for one marker, HbA1c, written out in full:
+
+```{r example-model}
+m_hba1c <- lm(log2(LBXGH) ~ obese + RIDAGEYR + sex + race_eth + smoker, data = d3)
+summary(m_hba1c)
+```
+
+The row `obeseObese` is the only one we use: obese adults have a log2(HbA1c) that is 0.088 higher, i.e. 2^0.088 = 1.063, or **6.3% higher HbA1c**, than non-obese adults of the same age, sex, race/ethnicity and smoking status. The other rows (age, sex, ...) are the corrections and are not tested.
+
+Now the same for all 20 markers:
+
+```{r fit-all}
+results <- test_markers(d3)
+```
+
+# Step 3.4: the obesity effect per marker
+
+*What: show for each marker only the effect of obesity: % difference, 95% confidence interval and p-value. Why: only this effect is part of the hypothesis; the covariates are a correction.*
+
+```{r results-table}
+results %>%
+  arrange(p_value) %>%
+  transmute(marker, system,
+            pct_diff = round(pct_diff, 1),
+            ci_95    = paste0("[", round(pct_low, 1), "; ", round(pct_high, 1), "]"),
+            p_value  = signif(p_value, 3))
+```
+
+# Step 3.5: correction for multiple testing
+
+*What: correct the 20 p-values with Benjamini-Hochberg (and Bonferroni for comparison). Why: with 20 tests at α = 0.05, the chance of at least one false positive is 1 − 0.95^20 = 64% if no marker truly differs (lesson 3).*
+
+**Two methods (lesson 3):**
+
+| Method | Controls | How | When |
+|---|---|---|---|
+| **Bonferroni** | the family-wise error rate: the chance of *at least one* false positive | multiply each p-value by the number of tests (20) | very strict; suitable for a few tests where every false positive is costly |
+| **Benjamini-Hochberg (BH)** | the false discovery rate (FDR): the expected *proportion* of false positives among the significant results | rank the p-values and compare each one with (rank / 20) × 0.05 | standard in omics studies (as in the DEA practical) |
+
+We use **BH with FDR < 0.05** as our main criterion: among the markers we call significant, we accept that on average at most 5% are false positives. Bonferroni is reported for comparison.
+
+```{r multiple-testing}
+1 - 0.95^20     # chance of at least one false positive with 20 uncorrected tests
+
+results %>%
+  arrange(p_value) %>%
+  transmute(marker,
+            p_value      = signif(p_value, 3),
+            p_bh         = signif(p_bh, 3),
+            p_bonferroni = signif(p_bonferroni, 3),
+            significant_bh = p_bh < 0.05)
+
+results %>%
+  summarise(n_significant_uncorrected = sum(p_value < 0.05),
+            n_significant_bh          = sum(p_bh < 0.05),
+            n_significant_bonferroni  = sum(p_bonferroni < 0.05))
+```
+
+**Interpretation.** **16 of the 20 markers** differ significantly between obese and non-obese adults after BH correction. Bonferroni gives exactly the same 16, because the p-values of these markers are extremely small (all below 10^-7). The 4 markers without a significant difference are total cholesterol, AST, creatinine and blood urea nitrogen (all p > 0.19).
+
+**Significance is not the same as importance.** With more than 5,000 participants, even very small differences become significant. Magnesium, for example, is only 2.2% lower in obese adults (p = 2 × 10^-15), a difference that is clinically negligible. That is why we always look at the **effect size** (% difference) next to the p-value, which the plots of step 3.7 do.
+
+# Step 3.6: check the model assumptions
+
+*What: check the residuals, collinearity and influential points. Why: the p-values and confidence intervals are only reliable if the assumptions of the linear model hold (lesson 3).*
+
+With 20 models we cannot inspect all diagnostic plots in detail. We therefore (1) summarise the shape of the residuals of all 20 models in one table, and (2) look at the full diagnostic plots of three representative markers.
+
+## Shape of the residuals of all 20 models
+
+The skewness of the residuals summarises how symmetric they are: 0 = symmetric, |skewness| > 1 = clearly skewed.
+
+```{r residual-skewness}
+skewness <- function(x) mean((x - mean(x))^3) / sd(x)^3
+
+residual_check <- d3 %>%
+  pivot_longer(all_of(markers$variable), names_to = "variable", values_to = "value") %>%
+  group_by(variable) %>%
+  group_modify(~ {
+    model <- lm(log2(value) ~ obese + RIDAGEYR + sex + race_eth + smoker, data = .x)
+    tibble(residual_skewness = skewness(resid(model)),
+           max_cooks_distance = max(cooks.distance(model)))
+  }) %>%
+  ungroup() %>%
+  left_join(markers %>% select(variable, marker), by = "variable") %>%
+  arrange(desc(abs(residual_skewness)))
+
+residual_check %>% mutate(across(where(is.double), ~ round(.x, 3)))
+```
+
+## Diagnostic plots of three markers
+
+We choose HbA1c (the most skewed residuals), HDL (a typical, well-behaved marker) and GGT (a liver enzyme with a long right tail).
+
+```{r diagnostics, fig.height = 7}
+for (v in c("LBXGH", "LBDHDD", "LBXSGTSI")) {
+  m <- lm(reformulate(c("obese", "RIDAGEYR", "sex", "race_eth", "smoker"),
+                      response = "log2_value"),
+          data = d3 %>% mutate(log2_value = log2(.data[[v]])))
+  par(mfrow = c(2, 2), oma = c(0, 0, 2, 0))
+  plot(m)
+  mtext(markers$marker[markers$variable == v], outer = TRUE, font = 2)
+}
+par(mfrow = c(1, 1), oma = c(0, 0, 0, 0))
+```
+
+## Collinearity: one check is enough
+
+All 20 models have **exactly the same explanatory variables** (obesity, age, sex, race/ethnicity, smoking) on the same participants; only the outcome changes. The VIF depends only on the explanatory variables, so it is the same for all 20 models and needs to be calculated only once.
+
+```{r vif}
+car::vif(m_hba1c)
+```
+
+## Conclusion of the assumption check
+
+- **Residuals:** for 13 of the 20 markers the residuals are roughly symmetric (|skewness| < 1). They are clearly right-skewed for **HbA1c and glucose** (skewness about 2.6–2.8), and somewhat skewed for AST, magnesium, creatinine, GGT and albumin (|skewness| 1.0–1.5). For HbA1c and glucose this is caused by the participants with diabetes, who form a long tail of very high values even on the log2 scale. With more than 5,000 participants, the estimates and confidence intervals remain reliable thanks to the central limit theorem (the t-test assumption "normal distribution *or* n > 30" of lesson 3), but these two markers should be interpreted with this in mind.
+- **Linearity and equal variance:** the mean of the residuals stays around 0 over the whole range of predicted values (Residuals vs Fitted), so there is no curve. For HDL and GGT the spread is about the same everywhere. For HbA1c the spread increases with the predicted value (Scale-Location line rising): older, obese participants include more people with diabetes, whose HbA1c varies more. This mainly makes the confidence interval of HbA1c a little less precise; it does not change the direction or the strong significance of the effect.
+- **Influential points:** the largest Cook's distance in any of the 20 models is 0.08 (creatinine), far below the usual limit of 1, so no single participant determines a result.
+- **Collinearity:** all (generalised) VIFs are close to 1, far below 5.
+
+# Step 3.7: volcano plot and forest plot
+
+*What: visualise the 20 results. Why: a volcano plot shows significance and effect size at the same time, as in the DEA practical; a forest plot shows the size and uncertainty of each effect, which is easier to read in the paper.*
+
+## Volcano plot
+
+- **x-axis:** the effect of obesity on the log2 scale (the coefficient; 0 = no difference, +0.5 = 41% higher, −0.5 = 29% lower).
+- **y-axis:** −log10(p-value): the higher, the more significant. A p-value of 0.05 is 1.3 on this scale, 10^-50 is 50.
+- **colour:** the physiological system; **grey:** not significant after BH correction.
+
+```{r volcano, fig.height = 6}
+system_colours <- c("Glucose" = "#E41A1C", "Lipids" = "#FF7F00", "Metabolic" = "#A65628",
+                    "Liver" = "#4DAF4A", "Inflammation" = "#984EA3", "Kidney" = "#377EB8",
+                    "Hormonal" = "#F781BF", "Vitamins and iron" = "#999999")
+
+volcano <- results %>%
+  mutate(label = str_remove(marker, " \\(.*\\)"),
+         colour_group = if_else(p_bh < 0.05, system, "Not significant (BH)")) %>%
+  ggplot(aes(x = coefficient, y = -log10(p_value), colour = colour_group)) +
+  geom_vline(xintercept = 0, colour = "grey70") +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed", colour = "grey50") +
+  geom_point(size = 3) +
+  geom_text_repel(aes(label = label), size = 3.2, show.legend = FALSE, max.overlaps = 30) +
+  scale_colour_manual(values = c(system_colours, "Not significant (BH)" = "grey75")) +
+  labs(x = "Effect of obesity (log2 difference, adjusted)", y = "-log10(p-value)",
+       colour = NULL,
+       title = "Blood markers in obese versus non-obese adults",
+       subtitle = "Adjusted for age, sex, race/ethnicity and smoking; dashed line: p = 0.05")
+volcano
+```
+
+## Forest plot
+
+The same results, now as % difference with 95% confidence interval, sorted by effect size and grouped by system.
+
+```{r forest, fig.height = 7}
+forest <- results %>%
+  mutate(label = str_remove(marker, " \\(.*\\)"),
+         label = fct_reorder(label, pct_diff),
+         significant = if_else(p_bh < 0.05, "Significant (BH)", "Not significant")) %>%
+  ggplot(aes(x = pct_diff, y = label, colour = system)) +
+  geom_vline(xintercept = 0, colour = "grey50") +
+  geom_errorbarh(aes(xmin = pct_low, xmax = pct_high), height = 0.3) +
+  geom_point(aes(shape = significant), size = 2.5) +
+  scale_shape_manual(values = c("Significant (BH)" = 16, "Not significant" = 1)) +
+  scale_colour_manual(values = system_colours) +
+  labs(x = "% difference in obese vs non-obese adults (95% CI)", y = NULL,
+       colour = "System", shape = NULL,
+       title = "Adjusted % difference per blood marker",
+       subtitle = "Adjusted for age, sex, race/ethnicity and smoking")
+forest
+
+ggsave(file.path(output_dir, "fig_part3_volcano.png"), volcano, width = 7, height = 5.5, dpi = 300)
+ggsave(file.path(output_dir, "fig_part3_forest.png"), forest, width = 7, height = 6, dpi = 300)
+```
+
+# Step 3.8: sensitivity analyses
+
+*What: repeat the 20 tests with three other choices. Why: to check that the conclusion does not depend on one specific decision.*
+
+| Sensitivity analysis | What changes | Why |
+|---|---|---|
+| (a) unadjusted | no covariates | shows how much the adjustment changes the results |
+| (b) + income | add income category | income is related to both obesity and health (diet, health care); not in the main model because 13% is missing |
+| (c) abdominal obesity | waist > 102 cm (men) / > 88 cm (women) instead of BMI ≥ 30 | BMI does not distinguish fat from muscle; abdominal fat is metabolically the most active |
+
+The function of step 3.3 makes this easy: we only change the arguments. `lm()` leaves out participants with a missing value (income, waist), so `n` can differ.
+
+```{r sensitivity}
+sensitivity <- bind_rows(
+  "Main analysis"         = results,
+  "(a) Unadjusted"        = test_markers(d3, covariates = NULL),
+  "(b) + income"          = test_markers(d3, covariates = c("RIDAGEYR", "sex", "race_eth", "smoker", "income_cat")),
+  "(c) Abdominal obesity" = test_markers(d3, exposure = "abdominal_obese"),
+  .id = "analysis") %>%
+  mutate(analysis = fct_inorder(analysis))
+
+# Number of participants and number of significant markers per analysis
+sensitivity %>%
+  group_by(analysis) %>%
+  summarise(n = max(n), n_significant_bh = sum(p_bh < 0.05))
+
+# Which markers are not significant in each analysis?
+sensitivity %>% filter(p_bh >= 0.05) %>% select(analysis, marker, pct_diff, p_bh)
+```
+
+```{r sensitivity-plot, fig.height = 7}
+sensitivity %>%
+  mutate(label = str_remove(marker, " \\(.*\\)"),
+         label = fct_reorder(label, pct_diff)) %>%
+  ggplot(aes(x = pct_diff, y = label, colour = analysis)) +
+  geom_vline(xintercept = 0, colour = "grey50") +
+  geom_point(position = position_dodge(width = 0.6), size = 2) +
+  scale_colour_manual(values = c("black", "#1B9E77", "#D95F02", "#7570B3")) +
+  labs(x = "% difference in obese vs non-obese adults", y = NULL, colour = NULL,
+       title = "Sensitivity analyses: the pattern stays the same")
+```
+
+**Interpretation.** In all four analyses, the same 16 markers are significant after BH correction (in the income analysis on 4,535 participants, in the abdominal obesity analysis on 5,031), and the directions are identical. The conclusion is therefore robust.
+
+- **(a) Unadjusted:** the effects change by at most a few percentage points. The markers that differ strongly between men and women become *smaller* without adjustment (e.g. SHBG −25.7% instead of −27.8%, ALT +19.2% instead of +22.3%, HDL −12.3% instead of −13.2%, uric acid +14.0% instead of +15.7%). This is because the obese group contains relatively more women (43% of women vs 39% of men are obese), and women naturally have higher HDL and SHBG and lower ALT and uric acid; without adjustment for sex, this partly masks the obesity effect. This shows why adjustment for sex is needed.
+- **(b) + income:** the estimates hardly change (all within about 2 percentage points), so income is not an important confounder.
+- **(c) Abdominal obesity:** the lipid effects become larger (triglycerides +39.6% instead of +30.1%, HDL −16.1% instead of −13.2%), in line with abdominal fat being the metabolically most harmful fat. The albuminuria effect is somewhat smaller (+16.2% instead of +21.8%).
+
+```{r save-results}
+write_csv(results %>% arrange(p_value), file.path(output_dir, "table_part3_results.csv"))
+write_csv(sensitivity, file.path(output_dir, "table_part3_sensitivity.csv"))
+```
+
+# Step 3.9: interpretation and conclusion
+
+*What: interpret significance and effect size per system, compare with the expectations of step 3.1, and answer the research question. Why: the assignment asks to "correctly formulate the interpretation".*
+
+## Observed versus expected direction
+
+```{r expected-vs-observed}
+results %>%
+  mutate(observed = case_when(p_bh >= 0.05 ~ "no difference",
+                              pct_diff > 0 ~ "higher",
+                              TRUE         ~ "lower"),
+         as_expected = observed == expected) %>%
+  arrange(system, desc(abs(pct_diff))) %>%
+  transmute(system, marker, expected, observed, as_expected,
+            pct_diff = round(pct_diff, 1), p_bh = signif(p_bh, 2))
+```
+
+## Results per system
+
+| System | Result in obese vs non-obese adults (adjusted) |
+|---|---|
+| Glucose | HbA1c +6.3%, glucose +8.7% |
+| Lipids | triglycerides +30.1%, HDL −13.2%; total cholesterol no difference |
+| Metabolic | uric acid +15.7%, magnesium −2.2% |
+| Liver | GGT +32.9%, ALT +22.3%, albumin −3.8%; AST no difference |
+| Inflammation | neutrophils +16.1%, white blood cells +14.0%, platelets +4.4% |
+| Kidney | urine albumin/creatinine +21.8%; creatinine and urea no difference |
+| Hormonal | SHBG −27.8% (the largest effect of all 20 markers) |
+| Vitamins and iron | iron −11.7%, vitamin D −10.1% |
+
+**19 of the 20 markers behave as expected.** The only exception is **AST**: we expected it to be higher, like the other liver enzymes, but it does not differ (+1.3%, p = 0.21). This is plausible: ALT is found mainly in the liver and is the more sensitive marker of fatty liver disease, whereas AST is also present in muscle and other tissues and usually rises only in more advanced liver damage. The three markers without an expected difference (total cholesterol, creatinine, urea) indeed show no difference, which also supports the specificity of the other findings.
+
+## Conclusion
+
+**Answer to the research question.** In 5,190 US adults (NHANES 2021–2023), 16 of 20 a priori selected blood markers differ significantly between obese and non-obese adults after adjustment for age, sex, race/ethnicity and smoking and after Benjamini-Hochberg correction. The largest differences are found for SHBG (−28%), GGT (+33%), triglycerides (+30%), ALT (+22%) and urine albumin/creatinine (+22%).
+
+**H2 is accepted.** Obesity is associated with an unfavourable profile in every system we studied: higher glucose and HbA1c (insulin resistance), the typical "high triglycerides, low HDL" lipid pattern, higher liver enzymes (fatty liver), higher inflammatory cell counts, more albumin in the urine (early kidney damage), lower SHBG, and lower vitamin D and iron. The result is robust in all sensitivity analyses.
+
+**Comparison with the literature.** This profile corresponds to the well-known metabolic syndrome and to the associations of obesity with non-alcoholic fatty liver disease, low-grade inflammation and albuminuria. The low SHBG reflects high insulin levels, and the low vitamin D and iron are consistent with storage of vitamin D in fat tissue and with inflammation-induced iron deficiency. Together with part 2 (higher CRP), the results show that obesity is reflected in almost all systems measured in the blood.
+
+**Limitations.**
+
+- **Cross-sectional design:** we observe associations, not cause and effect. For some markers the direction could even be reversed (e.g. low SHBG and insulin resistance can also promote weight gain).
+- **Effect size versus significance:** with n > 5,000, small effects become significant; e.g. the difference in magnesium (−2%) is clinically negligible.
+- **Diabetes and medication:** participants with diabetes cause skewed residuals for HbA1c and glucose. We have no information on medication (e.g. glucose- or lipid-lowering drugs), which may reduce the observed differences.
+- **Not all participants were fasting:** glucose and triglycerides depend on the last meal; HbA1c is not affected by this.
+- **Obesity defined by BMI:** BMI is an indirect measure of body fat, but the results with waist circumference are similar.
+- **No survey weights:** the results describe associations in this sample (see part 1, step 1.12).
