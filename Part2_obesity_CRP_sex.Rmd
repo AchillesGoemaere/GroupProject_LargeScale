@@ -93,7 +93,7 @@ theme_set(theme_classic())
 Use the same `data_dir` as in part 1. The preprocessed data are read from the `output` folder that part 1 created.
 
 ```{r paths}
-data_dir <- "C:/Users/achil/OneDrive/Documenten/AJ 2026-2027/Semester 1/Large Scale Analysis of Biomedical Data/Group Project"
+data_dir <- "C:/Users/achil/Documents/GitHub/GroupProject_LargeScale/data"
 output_dir <- file.path(data_dir, "output")
 
 nhanes <- readRDS(file.path(output_dir, "nhanes_clean.rds"))
@@ -127,6 +127,10 @@ We do not impute: in part 1 (step 1.7, check 1) we showed that the 517 participa
 d2 <- nhanes %>%
   filter(!is.na(obese), !is.na(LBXHSCRP), !is.na(smoker)) %>%
   mutate(log2_crp = log2(LBXHSCRP),     # outcome on the log2 scale
+         # income categories for sensitivity analysis (b), made here from the income-to-poverty
+         # ratio so that this notebook also works with an older nhanes_clean.rds
+         income_cat = cut(INDFMPIR, breaks = c(0, 1.3, 3.5, Inf), right = FALSE,
+                          labels = c("<1.3", "1.3-3.5", ">=3.5")),
          bmi_per5 = BMXBMI / 5)         # BMI in steps of 5 units (sensitivity analysis, step 2.8)
 
 nrow(d2)                                 # 5,412 participants
@@ -327,6 +331,15 @@ How to read these plots:
 - **Scale-Location** (bottom left): a horizontal red line means that the spread of the residuals is the same everywhere (assumption 3).
 - **Residuals vs Leverage** (bottom right): points outside the dashed Cook's distance lines would be influential.
 
+**Interpretation of the diagnostic plots.**
+
+- **Residuals vs Fitted:** the red line is flat around 0, so there is no systematic pattern and the model is not biased for any range of predicted values. The points form two clouds: non-obese participants (predicted values around 0–1) and obese participants (around 1.3–2.5). This is expected because obesity is a binary variable with a large effect. The positive residuals reach further (up to about +7) than the negative ones (down to about −5): some participants have a much higher CRP than the model predicts.
+- **Q-Q plot:** the residuals follow the diagonal closely in the middle, but bend upwards in the upper tail (above about 2 standard deviations). The residual distribution therefore has a slightly heavier right tail than a normal distribution (skewness 0.33). These are most likely participants with an acute infection or inflammation, e.g. participants 3440, 2831 and 3540, who are non-obese but have a very high CRP. With more than 5,000 participants, this small deviation does not affect the validity of the p-values and confidence intervals (central limit theorem). In addition, sensitivity analysis (a) in step 2.8 excludes CRP values > 10 mg/L and leads to the same conclusion.
+- **Scale-Location:** the red line is flat, so the spread of the residuals is the same over the whole range of predicted values (homoscedasticity).
+- **Residuals vs Leverage:** the highest leverage is only about 0.005, and no point comes near the Cook's distance lines (they are not even visible within the plot). No single participant has a large influence on the estimates. The vertical bands are caused by the categorical predictors: participants from smaller ethnic groups have a slightly higher leverage.
+
+**Conclusion:** the assumptions of the linear model are met. The only deviation is a slightly heavier right tail of the residuals, which is covered by the sensitivity analysis without CRP > 10 mg/L.
+
 ## Linearity of age
 
 Age is the only continuous covariate. We check whether a straight line is sufficient by plotting the residuals against age.
@@ -352,6 +365,9 @@ bind_rows("Linear age (main model)" = ratio_table(m2),
   filter(str_detect(term, "obese"))
 ```
 
+**Interpretation.** The squared age term is statistically significant (F-test, p ≈ 0.002), so the relation between age and CRP is slightly curved. However, this curve is small and does not matter for our research question: the obesity effect in men (ratio 2.07 vs 2.06) and the obesity × sex interaction (ratio 1.42 in both models) are practically identical. We therefore keep the simpler main model with a linear age term.
+>>>>>>> Stashed changes
+
 ## Influential points: Cook's distance
 
 ```{r cooks-distance}
@@ -360,6 +376,8 @@ c(max_cooks_distance  = max(cooks),
   n_above_1           = sum(cooks > 1),
   n_above_4_over_n    = sum(cooks > 4 / nrow(d2)))
 ```
+
+**Interpretation.** Cook's distance measures how much the model coefficients would change if a single participant were left out. The largest Cook's distance is about 0.004, far below the usual cut-off of 1, and no participant exceeds 1. About 300 participants (5.5%) are above the stricter rule of thumb 4/n (= 0.0007). With n = 5,412 this threshold is very low, so this proportion is expected; these are mainly participants with an exceptionally high CRP (the upper tail in the Q-Q plot). No single participant therefore has a large influence on the estimates, and no observations need to be removed.
 
 ## Collinearity: variance inflation factor (VIF)
 
@@ -370,6 +388,7 @@ We calculate the VIF on the model **without** the interaction term. In a model w
 ```{r vif}
 car::vif(m2_no_interaction)
 ```
+**Interpretation.** The variance inflation factor (VIF) shows how much the uncertainty of a coefficient increases because that predictor is correlated with the other predictors. Because race/ethnicity is a categorical variable with 5 coefficients, `car::vif()` reports the generalised VIF (GVIF); the last column, GVIF^(1/(2*Df)), corrects for the number of coefficients so that all variables can be compared. All values are close to 1, far below the cut-off of 5 used in the course notebooks. Obesity, sex, age, race/ethnicity and smoking are therefore hardly correlated with each other, and the model can estimate their effects separately and precisely: there is no collinearity problem.
 
 ## Conclusion of the assumption check
 
@@ -507,6 +526,32 @@ knitr::kable(model_table, caption = "Ratios of hs-CRP (2^coefficient) with 95% c
 
 write_csv(model_table, file.path(output_dir, "table_part2_models.csv"))
 write_csv(sensitivity, file.path(output_dir, "table_part2_sensitivity.csv"))
+```
+
+## Combined figure for the paper (Figure 2 of the report)
+
+The paper has a page limit, so we combine two panels into one figure: (A) the predicted CRP per group from the main model (the figure above), and (B) the ratio per sex in the main analysis and in the sensitivity analyses (a)–(c) of step 2.8. Sensitivity analysis (d) is left out of panel B because its ratio is expressed per 5 BMI units and is therefore not on the same scale.
+
+```{r combined-figure, fig.width = 8, fig.height = 3.4}
+fig_part2_b <- sensitivity %>%
+  filter(analysis != "(d) BMI per 5 units") %>%
+  mutate(analysis = fct_rev(fct_inorder(analysis)),
+         sex = factor(sex, levels = c("Male", "Female"))) %>%
+  ggplot(aes(x = ratio, y = analysis, colour = sex)) +
+  geom_vline(xintercept = 1, colour = "grey50") +
+  geom_pointrange(aes(xmin = ratio_low, xmax = ratio_high),
+                  position = position_dodge(width = 0.5)) +
+  scale_colour_manual(values = c("Male" = "#3182BD", "Female" = "#D6604D")) +
+  scale_x_continuous(limits = c(0.9, 3.4)) +
+  labs(x = "Ratio of hs-CRP, obese vs not obese (95% CI)", y = NULL, colour = NULL)
+
+fig_part2_combined <- ggarrange(fig_part2 + labs(title = NULL, subtitle = NULL), fig_part2_b,
+                                ncol = 2, widths = c(1, 1.35), labels = c("A", "B"),
+                                common.legend = TRUE, legend = "bottom")
+fig_part2_combined
+
+ggsave(file.path(output_dir, "fig_part2_combined.png"), fig_part2_combined,
+       width = 18, height = 7.5, units = "cm", dpi = 300)
 ```
 
 # Step 2.10: conclusion
