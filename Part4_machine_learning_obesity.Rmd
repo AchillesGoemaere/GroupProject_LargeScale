@@ -1,0 +1,610 @@
+---
+title: "LSABD group project – Part 4: predicting obesity from the blood profile (machine learning)"
+author: "Group ..."
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: false
+    code_folding: show
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 8, fig.height = 5)
+```
+
+# Aim of this notebook
+
+This notebook carries out **part 4** of the project plan (steps 4.1–4.9). Parts 2 and 3 asked whether obese and non-obese adults *differ* in their blood (statistical inference). Part 4 asks a different question: can we *predict* for a new person whether he or she is obese, using only a blood sample, age and sex (machine learning)?
+
+**Research question (RQ3).** How well can obesity be predicted from the blood profile, and which markers or physiological systems contribute most?
+
+**Hypothesis (H3).** A model with blood markers predicts obesity better than a model with only age, sex and smoking (cotinine).
+
+## Statistics (parts 2–3) versus machine learning (part 4)
+
+| | Parts 2–3 | Part 4 |
+|---|---|---|
+| Question | Is there a difference between groups, and how large is it? | How well can we predict the group of a *new* person? |
+| Role of obesity | explanatory variable | **target** (the outcome to predict) |
+| Role of the blood markers | outcome (one model per marker) | **features** (all together in one model) |
+| Data used | all participants | **training set** to build the model, **test set** to evaluate it |
+| Result | effect sizes, p-values | AUC, sensitivity, specificity, important features |
+
+## Data leakage: the central concern of this notebook
+
+**Data leakage** occurs when information that would not be available in practice, or information from the test set, is used to build the model. The model then looks better on paper than it really is (ML lessons, notebooks 1, 3 and 5). There are two kinds, and this notebook protects against both:
+
+| Kind of leakage | Example | How we prevent it | Step |
+|---|---|---|---|
+| **Target leakage**: a feature contains the answer | BMI, weight, height or waist circumference: obesity is *calculated* from BMI | remove all body measurements and variables derived from them | 4.1 |
+| **Train–test leakage**: the test set influences the model | imputing or standardising on the full dataset; choosing hyperparameters on the test set; selecting features with results that used the test set | split first; every preprocessing step is learned on the training data only (inside a *recipe*); hyperparameters chosen by cross-validation on the training set; the test set is used **once**, at the end | 4.2–4.6 |
+
+In addition, we check that **choices made in earlier parts** do not leak information:
+
+- **Part 1 feature filters** (missing values, modal frequency, detection limit) did not use obesity (label-independent), so they cannot favour features that predict obesity.
+- **Part 1 log2 transformation** was decided on the full dataset. We therefore do **not** use the log2 data of part 1: we start from the original values and let the recipe learn the transformation on the training data only.
+- **Part 3 results** (which markers differ significantly) were calculated on all participants, including the future test set. We therefore do **not** use them to select features: the model gets all 101 laboratory features, and part 3 is only used afterwards to compare the conclusions (step 4.8).
+
+## Steps of this notebook
+
+| Step | What | Why |
+|---|---|---|
+| 4.1 | Target and features; remove body measurements | Prevent target leakage |
+| 4.2 | Train/test split 80/20, stratified, fixed seed | The test set stays unseen for a fair evaluation |
+| 4.3 | Preprocessing recipe, learned on the training data only | Prevent train–test leakage (ML lessons) |
+| 4.4 | Two algorithms, tuned with cross-validation on the training set | Lasso is interpretable; random forest captures non-linear effects |
+| 4.5 | Nested model comparison A–D | Test H3, and see which system contributes most |
+| 4.6 | One evaluation on the test set | "Only use the test data once!" |
+| 4.7 | Inspect the fitted model parameters | Which features does the model use? |
+| 4.8 | Visualisations and comparison with part 3 | Do statistics and machine learning point to the same markers? |
+| 4.9 | Interpretation | Is the model good enough, and what does it teach us about biology? |
+
+# Step 0: setup
+
+*What: load the packages and set the paths. Why: all later steps use them; change only `data_dir` on your own computer.*
+
+We use **tidymodels**, the R equivalent of scikit-learn in the ML lessons. Its *recipes* play the role of a scikit-learn `Pipeline`: every preprocessing step is learned on the data the model is trained on, and then applied unchanged to new data. This is what makes the analysis leakage-free.
+
+```{r packages}
+# install.packages(c("tidymodels", "glmnet", "ranger", "pROC")) if needed
+library(tidyverse)
+library(tidymodels)   # rsample (split), recipes (preprocessing), parsnip (models),
+                      # workflows, tune (cross-validation), yardstick (metrics)
+library(pROC)         # confidence interval of the AUC and DeLong test to compare AUCs
+tidymodels_prefer()   # use the tidymodels version when functions have the same name
+
+theme_set(theme_classic())
+```
+
+Use the same `data_dir` as in part 1.
+
+```{r paths}
+data_dir <- "C:/Users/achil/OneDrive/Documenten/AJ 2026-2027/Semester 1/Large Scale Analysis of Biomedical Data/Group Project"
+output_dir <- file.path(data_dir, "output")
+
+nhanes   <- readRDS(file.path(output_dir, "nhanes_clean.rds"))   # original (untransformed) values
+lab_info <- read_csv(file.path(output_dir, "lab_features.csv"))  # the 101 laboratory features of part 1
+lab_features <- lab_info$variable
+length(lab_features)
+```
+
+# Step 4.1: target and features
+
+*What: define the target (obesity) and the features, and remove every variable that contains the answer. Why: prevent target leakage.*
+
+## Target
+
+The target is obesity (BMI ≥ 30). We recode it with the **event first** (`obese`, then `not_obese`), because the tidymodels metrics treat the first level as the "positive" class: sensitivity is then the proportion of obese people that the model recognises.
+
+## Features
+
+| Included as feature | Why |
+|---|---|
+| 101 laboratory features (part 1) | the blood profile, the core of the research question |
+| age, sex | basic information that is always available and influences many markers |
+| cotinine (`LBXCOT`) | an objective blood measure of smoking, a known confounder |
+
+| Excluded | Why |
+|---|---|
+| BMI, weight, height, BMI category | **target leakage**: obesity is calculated from these |
+| waist circumference, abdominal obesity | **target leakage**: a body measurement that almost defines obesity |
+| `smoker` | derived from cotinine; cotinine itself is included as a continuous feature |
+| race/ethnicity, income, education | not part of the research question (blood profile); keeping the feature set limited to blood + age + sex makes the comparison with the base model clean |
+| blood pressure, questionnaire variables | not part of the research question |
+
+## Participants
+
+Participants without a blood draw are missing almost all laboratory features (98–101 of 101). Imputing 100 values for them would mean predicting from invented data, and in practice the model can only be used for someone with a blood test. We therefore keep participants with a BMI who have **at least half (≥ 51) of the 101 laboratory features**. This rule uses only the features, never obesity, and is applied before the split, so it does not cause leakage.
+
+```{r target-features}
+leaky_vars <- c("BMXBMI", "BMXWT", "BMXHT", "bmi_cat", "BMXWAIST", "abdominal_obese")
+
+d4 <- nhanes %>%
+  filter(!is.na(obese)) %>%
+  mutate(n_lab_missing = rowSums(is.na(pick(all_of(lab_features))))) %>%
+  filter(n_lab_missing <= 50) %>%
+  transmute(SEQN,
+            obese = factor(if_else(obese == "Obese", "obese", "not_obese"),
+                           levels = c("obese", "not_obese")),
+            RIDAGEYR, sex, LBXCOT,
+            across(all_of(lab_features)))
+
+# Check: no leaky variable is among the columns
+stopifnot(!any(leaky_vars %in% names(d4)))
+
+dim(d4)            # 5,622 participants; SEQN + target + 3 + 101 features
+d4 %>% count(obese) %>% mutate(pct = round(n / sum(n) * 100, 1))
+
+# Remaining missing values (handled by imputation in step 4.3)
+mean(is.na(d4 %>% select(-SEQN, -obese))) * 100
+```
+
+**Interpretation.** 5,622 adults are used, of whom 41% are obese. The classes are reasonably balanced, so no oversampling or class weights are needed. About 2% of the feature values are missing; they will be imputed inside the recipe.
+
+## Illustration: what target leakage would look like
+
+To show why removing the body measurements matters, we briefly fit a model with **only waist circumference** on a split of the data. This model is *not* part of our analysis; it only illustrates the problem.
+
+```{r leakage-demo}
+set.seed(1)
+demo_split <- initial_split(nhanes %>% filter(!is.na(obese), !is.na(BMXWAIST)), prop = 0.8, strata = obese)
+demo_fit   <- glm(obese ~ BMXWAIST + sex, data = training(demo_split), family = binomial)
+demo_prob  <- predict(demo_fit, testing(demo_split), type = "response")
+auc(testing(demo_split)$obese, demo_prob, quiet = TRUE)
+```
+
+With waist circumference and sex alone the AUC is about 0.95. Such a model looks excellent, but it is useless: whoever measures the waist can also measure BMI. Our question is whether the **blood** contains information about obesity, so these variables must be excluded.
+
+# Step 4.2: train/test split
+
+*What: split the data once into 80% training and 20% test data, stratified on obesity, with a fixed seed. Why: the test set represents "new patients"; it must stay unseen until the final evaluation. Stratification keeps the proportion of obese people equal in both sets; the seed makes the split reproducible.*
+
+```{r split}
+set.seed(2026)
+data_split <- initial_split(d4, prop = 0.8, strata = obese)
+train <- training(data_split)
+test  <- testing(data_split)
+
+c(train = nrow(train), test = nrow(test))
+bind_rows(train = train %>% count(obese), test = test %>% count(obese), .id = "set") %>%
+  group_by(set) %>% mutate(pct = round(n / sum(n) * 100, 1))
+
+# Check: no participant is in both sets
+stopifnot(length(intersect(train$SEQN, test$SEQN)) == 0)
+```
+
+**From here on, the test set is not used until step 4.6.** All choices (preprocessing, hyperparameters, comparison of models) are based on the training set only.
+
+## Cross-validation folds within the training set
+
+To choose hyperparameters and compare models without touching the test set, we split the **training set** into 5 folds (5-fold cross-validation). Each model is trained 5 times on 4 folds and evaluated on the fifth. This plays the role of the validation set of ML notebook 5, but uses all training data and gives a more stable estimate. All models use the **same folds**, so their cross-validation results are directly comparable.
+
+```{r folds}
+set.seed(2026)
+folds <- vfold_cv(train, v = 5, strata = obese)
+folds
+```
+
+# Step 4.3: preprocessing recipe (learned on the training data only)
+
+*What: define the preprocessing steps as a recipe. Why: a recipe is "learned" (prepped) on the data the model is trained on and then applied unchanged to other data. Inside cross-validation it is learned again on each set of 4 folds; for the final model on the full training set. The test set never influences it.*
+
+| Recipe step | What it learns from the training data | Why |
+|---|---|---|
+| `update_role(SEQN, new_role = "id")` | nothing | SEQN identifies participants and must not be used as a feature |
+| `step_rm()` | nothing | removes the feature groups that are left out in models A, C and D (step 4.5) |
+| `step_impute_median()` | the median of each feature | fills in the ~2% missing values; the median is robust to skewed values (as in ML notebook 5) |
+| `step_YeoJohnson()` | the best power transformation per feature | makes skewed features (e.g. CRP, GGT) more symmetric, like the log2 of part 1, but now estimated on the training data only; unlike log2 it also works for zeros |
+| `step_normalize()` | the mean and SD of each feature | puts all features on the same scale; needed for the Lasso, whose penalty would otherwise depend on the units |
+| `step_dummy()` | the levels of sex | turns sex into a 0/1 variable |
+
+```{r recipe}
+make_recipe <- function(drop_vars = character(0)) {
+  rec <- recipe(obese ~ ., data = train) %>%
+    update_role(SEQN, new_role = "id")
+  if (length(drop_vars) > 0) rec <- rec %>% step_rm(all_of(drop_vars))
+  rec %>%
+    step_impute_median(all_numeric_predictors()) %>%
+    step_YeoJohnson(all_numeric_predictors()) %>%
+    step_normalize(all_numeric_predictors()) %>%
+    step_dummy(all_nominal_predictors())
+}
+```
+
+**Demonstration that the recipe only uses the training data.** We prep the recipe on the training set and look at the median that it will use to impute CRP. It equals the median of the training set, not that of the test set or of the full data.
+
+```{r recipe-demo}
+rec_prepped <- prep(make_recipe(), training = train)
+
+# Median used for imputation of CRP, learned by the recipe
+tidy(rec_prepped, number = 1) %>% filter(terms == "LBXHSCRP")
+
+c(median_train = median(train$LBXHSCRP, na.rm = TRUE),
+  median_test  = median(test$LBXHSCRP,  na.rm = TRUE))
+```
+
+# Step 4.4: two algorithms, tuned with cross-validation
+
+*What: define a Lasso logistic regression and a random forest, and choose their hyperparameters with 5-fold cross-validation on the training set. Why: they are two complementary algorithms, and hyperparameters must never be chosen on the test set.*
+
+| Algorithm | How it works | Hyperparameters (tuned by CV) | Why |
+|---|---|---|---|
+| **Logistic regression with Lasso** (`glmnet`) | a logistic regression whose coefficients are shrunk towards 0 by a penalty; unimportant features get exactly 0 | `penalty` (λ): the strength of the shrinkage | interpretable (coefficients with a direction); the penalty prevents overfitting with 100+ correlated features (ML notebook 2) |
+| **Random forest** (`ranger`) | many decision trees, each on a bootstrap sample and a random subset of features; the prediction is the average vote | `mtry`: features per split; `min_n`: minimum observations in a leaf | captures non-linear effects and interactions without specifying them |
+| **Logistic regression** (`glm`) | ordinary logistic regression | none | only for the base model A with 3 features |
+
+**How the Lasso penalty is chosen.** We try 30 values of λ and calculate the cross-validated AUC of each. We then use the **one-standard-error rule**: the largest λ (simplest model, fewest features) whose AUC is within one standard error of the best AUC. This gives a model that performs as well as the best one, within the uncertainty, but uses fewer features and is therefore easier to interpret and less overfitted.
+
+The evaluation metric is the **AUC** (area under the ROC curve): the probability that a randomly chosen obese person gets a higher predicted probability than a randomly chosen non-obese person. 0.5 = no better than chance, 1 = perfect. It does not depend on a classification threshold.
+
+```{r model-specs}
+logit_spec <- logistic_reg() %>% set_engine("glm")
+
+lasso_spec <- logistic_reg(penalty = tune(), mixture = 1) %>%   # mixture = 1: Lasso
+  set_engine("glmnet")
+lasso_grid <- grid_regular(penalty(range = c(-4, -0.5)), levels = 30)   # λ from 10^-4 to 10^-0.5
+
+rf_spec <- rand_forest(mtry = tune(), min_n = tune(), trees = 500) %>%
+  set_engine("ranger") %>%
+  set_mode("classification")
+rf_grid <- expand_grid(mtry = c(5, 10, 20, 40), min_n = c(5, 20))
+
+auc_metric <- metric_set(roc_auc)
+```
+
+The functions below do, for one feature set: (1) cross-validation on the training folds, (2) choice of the hyperparameters, (3) fitting the final model on the **whole training set**. The test set is not an argument of these functions, so it cannot be used.
+
+```{r fit-functions}
+# Base model without hyperparameters: only cross-validation + final fit
+fit_logit <- function(drop_vars) {
+  wf <- workflow() %>% add_recipe(make_recipe(drop_vars)) %>% add_model(logit_spec)
+  cv <- fit_resamples(wf, resamples = folds, metrics = auc_metric)
+  list(cv_auc = collect_metrics(cv), final = fit(wf, data = train))
+}
+
+# Lasso: tune the penalty, choose it with the one-standard-error rule, fit on the training set
+fit_lasso <- function(drop_vars) {
+  wf <- workflow() %>% add_recipe(make_recipe(drop_vars)) %>% add_model(lasso_spec)
+  cv <- tune_grid(wf, resamples = folds, grid = lasso_grid, metrics = auc_metric)
+  best <- select_by_one_std_err(cv, metric = "roc_auc", desc(penalty))
+  list(cv = cv,
+       best = best,
+       cv_auc = collect_metrics(cv) %>% filter(penalty == best$penalty),
+       final = fit(finalize_workflow(wf, best), data = train))
+}
+
+# Random forest: tune mtry and min_n, take the best combination, fit on the training set
+fit_rf <- function(drop_vars, importance = "none") {
+  wf <- workflow() %>% add_recipe(make_recipe(drop_vars)) %>% add_model(rf_spec)
+  set.seed(2026)
+  cv <- tune_grid(wf, resamples = folds, grid = rf_grid, metrics = auc_metric)
+  best <- select_best(cv, metric = "roc_auc")
+  final_wf <- finalize_workflow(wf, best) %>%
+    update_model(finalize_model(rf_spec, best) %>%
+                   set_engine("ranger", importance = importance, seed = 2026))
+  list(cv = cv,
+       best = best,
+       cv_auc = collect_metrics(cv) %>% filter(mtry == best$mtry, min_n == best$min_n),
+       final = fit(final_wf, data = train))
+}
+```
+
+# Step 4.5: nested model comparison A–D
+
+*What: train models on four feature sets. Why: A versus B tests H3 (do the blood markers add information to age, sex and cotinine?). B versus C and D shows how much the inflammation markers and the metabolic markers contribute.*
+
+| Model | Features | Question |
+|---|---|---|
+| **A** (base) | age, sex, cotinine | how well can we predict without blood markers? |
+| **B** (full) | A + all 101 laboratory features | H3: do the blood markers improve the prediction? |
+| **C** | B without the 12 inflammation markers | how much do the inflammation markers contribute? |
+| **D** | B without the 10 metabolic markers (glucose, lipids, uric acid, liver enzymes) | how much do the metabolic markers contribute? |
+
+The groups are defined **in advance on the basis of biology** (the same systems as in part 3), not on the basis of the results, so this choice does not leak information either.
+
+```{r feature-groups}
+inflammation_markers <- c("LBXHSCRP",                                    # CRP
+                          "LBXWBCSI", "LBDNENO", "LBDLYMNO", "LBDMONO",  # white blood cells (counts)
+                          "LBXNEPCT", "LBXLYPCT", "LBXMOPCT", "LBXEOPCT", "LBXBAPCT",  # (percentages)
+                          "LBXPLTSI", "LBXMPSI")                         # platelets
+metabolic_markers    <- c("LBXGH", "LBXSGL",                             # glucose
+                          "LBDHDD", "LBXTC", "LBXSTR",                   # lipids
+                          "LBXSUA",                                      # uric acid
+                          "LBXSATSI", "LBXSASSI", "LBXSGTSI", "LBXSAPSI")  # liver enzymes
+stopifnot(all(c(inflammation_markers, metabolic_markers) %in% lab_features))
+
+drop_sets <- list(
+  A = lab_features,            # remove all laboratory features
+  B = character(0),            # remove nothing
+  C = inflammation_markers,
+  D = metabolic_markers)
+```
+
+Now we train all models. The random forest takes a few minutes. Permutation importance (step 4.7) is only calculated for the final random forest of model B, because it is slow and only needed there.
+
+```{r train-models}
+model_A       <- fit_logit(drop_sets$A)
+lasso_models  <- map(drop_sets[c("B", "C", "D")], fit_lasso)
+rf_models     <- list(B = fit_rf(drop_sets$B, importance = "permutation"),
+                      C = fit_rf(drop_sets$C),
+                      D = fit_rf(drop_sets$D))
+```
+
+## Cross-validation results (training set only)
+
+```{r cv-results}
+cv_results <- bind_rows(
+  "A: base (logistic)" = model_A$cv_auc,
+  "B: all (Lasso)"     = lasso_models$B$cv_auc,
+  "C: no inflammation (Lasso)" = lasso_models$C$cv_auc,
+  "D: no metabolic (Lasso)"    = lasso_models$D$cv_auc,
+  "B: all (random forest)"     = rf_models$B$cv_auc,
+  "C: no inflammation (random forest)" = rf_models$C$cv_auc,
+  "D: no metabolic (random forest)"    = rf_models$D$cv_auc,
+  .id = "model") %>%
+  transmute(model, cv_auc = round(mean, 3), std_err = round(std_err, 3))
+cv_results
+
+# Chosen hyperparameters
+map_dfr(lasso_models, "best", .id = "feature_set")
+map_dfr(rf_models, "best", .id = "feature_set")
+```
+
+```{r lasso-tuning-plot}
+autoplot(lasso_models$B$cv) +
+  geom_vline(xintercept = lasso_models$B$best$penalty, linetype = "dashed") +
+  labs(title = "Lasso (model B): cross-validated AUC per penalty",
+       subtitle = "Dashed line: penalty chosen with the one-standard-error rule")
+```
+
+**How to read the tuning plot.** With a very small penalty (left), the Lasso keeps almost all features and the AUC is at its maximum. With a large penalty (right), more and more coefficients become 0 and the AUC drops. The chosen penalty is the largest one that is still as good as the best within one standard error.
+
+## Leakage check before opening the test set
+
+Before we use the test set, we verify the conditions for a leakage-free evaluation:
+
+```{r leakage-check}
+used_features <- lasso_models$B$final %>% extract_recipe() %>%
+  summary() %>% filter(role == "predictor") %>% pull(variable)
+
+c(n_features_model_B          = length(used_features),
+  body_measurements_in_model  = sum(leaky_vars %in% used_features),
+  participants_in_both_sets   = length(intersect(train$SEQN, test$SEQN)),
+  recipe_trained_on_n_rows    = nrow(train),
+  test_rows                   = nrow(test))
+```
+
+- The model contains 104 features (101 laboratory features + age, sex and cotinine) and **no body measurements** (no target leakage).
+- **No participant** is in both the training and the test set.
+- The recipe (imputation, transformation, standardisation) and the hyperparameters were learned on the **training set only**.
+- No feature was selected with results that used the test set (part 3 was not used).
+
+# Step 4.6: one evaluation on the test set
+
+*What: predict the test set with the final models and calculate the AUC with a 95% confidence interval, the ROC curves, and a confusion matrix. Why: this is the honest estimate of how well the models work for new people. The test set is used once, for all models at the same time; nothing is changed afterwards.*
+
+```{r test-predictions}
+final_models <- list(
+  "A: base (logistic)"         = model_A$final,
+  "B: all (Lasso)"             = lasso_models$B$final,
+  "C: no inflammation (Lasso)" = lasso_models$C$final,
+  "D: no metabolic (Lasso)"    = lasso_models$D$final,
+  "B: all (random forest)"     = rf_models$B$final,
+  "C: no inflammation (random forest)" = rf_models$C$final,
+  "D: no metabolic (random forest)"    = rf_models$D$final)
+
+test_pred <- imap_dfr(final_models, ~ predict(.x, new_data = test, type = "prob") %>%
+                        bind_cols(predict(.x, new_data = test, type = "class")) %>%
+                        bind_cols(test %>% select(obese)) %>%
+                        mutate(model = .y)) %>%
+  mutate(model = fct_inorder(model))
+```
+
+## AUC with 95% confidence interval
+
+`pROC` calculates the AUC with a 95% confidence interval (DeLong method). The CI shows how precise the estimate is with 1,125 test participants.
+
+```{r test-auc}
+roc_list <- test_pred %>%
+  split(.$model) %>%
+  map(~ roc(response = .x$obese, predictor = .x$.pred_obese,
+            levels = c("not_obese", "obese"), direction = "<", quiet = TRUE))
+
+test_auc <- imap_dfr(roc_list, ~ {
+  ci <- ci.auc(.x)
+  tibble(model = .y, test_auc = round(ci[2], 3), ci_low = round(ci[1], 3), ci_high = round(ci[3], 3))
+}) %>%
+  left_join(cv_results %>% select(model, cv_auc), by = "model")
+test_auc
+
+auc_of <- function(m) test_auc$test_auc[test_auc$model == m]   # used in the text below
+```
+
+**Compare the test AUC with the cross-validated AUC** (`cv_auc`, training set). If they are close, the models are **not overfitted**: they perform as well on new people as during cross-validation. A test AUC much lower than the CV AUC would point to overfitting or to leakage within the training procedure.
+
+## Comparing the models: DeLong test
+
+All models are evaluated on the **same** test participants, so their AUCs are compared with a *paired* test (DeLong).
+
+```{r delong}
+compare_auc <- function(m1, m2) {
+  t <- roc.test(roc_list[[m1]], roc_list[[m2]], method = "delong")
+  tibble(comparison = paste(m1, "vs", m2),
+         auc_1 = round(as.numeric(t$estimate[1]), 3),
+         auc_2 = round(as.numeric(t$estimate[2]), 3),
+         p_value = signif(t$p.value, 3))
+}
+
+auc_comparisons <- bind_rows(
+  compare_auc("B: all (Lasso)", "A: base (logistic)"),          # H3
+  compare_auc("B: all (Lasso)", "C: no inflammation (Lasso)"),
+  compare_auc("B: all (Lasso)", "D: no metabolic (Lasso)"),
+  compare_auc("B: all (Lasso)", "B: all (random forest)"))      # Lasso vs random forest
+auc_comparisons
+```
+
+## Confusion matrix and other metrics of model B (Lasso)
+
+The confusion matrix needs a threshold: a person is classified as obese if the predicted probability is ≥ 0.5 (the default; it was **not** optimised on the test set, which would be leakage).
+
+```{r confusion-matrix}
+pred_B <- test_pred %>% filter(model == "B: all (Lasso)")
+
+conf_mat(pred_B, truth = obese, estimate = .pred_class)
+
+class_metrics <- metric_set(accuracy, sens, spec, ppv, npv, f_meas)
+class_metrics(pred_B, truth = obese, estimate = .pred_class) %>%
+  mutate(.estimate = round(.estimate, 3))
+```
+
+How to read these metrics (event = obese):
+
+| Metric | Meaning |
+|---|---|
+| accuracy | % of all test participants classified correctly |
+| sensitivity (`sens`) | % of obese participants that the model recognises as obese |
+| specificity (`spec`) | % of non-obese participants correctly classified as non-obese |
+| positive predictive value (`ppv`) | if the model says "obese", how often is that correct? |
+| negative predictive value (`npv`) | if the model says "not obese", how often is that correct? |
+| F1 (`f_meas`) | the harmonic mean of sensitivity and PPV |
+
+For comparison: a model that always predicts "not obese" would have an accuracy of 59% (the proportion of non-obese people), but a sensitivity of 0.
+
+# Step 4.7: inspect the fitted model parameters
+
+*What: look at which features the final models use and how. Why: the assignment asks to "inspect the fitted model parameters"; this tells us what the model has learned about the biology.*
+
+## Lasso coefficients (model B)
+
+The coefficients are on the **standardised** scale (after the Yeo-Johnson transformation and standardisation), so they can be compared between features: a coefficient of 0.5 means that one standard deviation higher value increases the log-odds of obesity by 0.5 (odds × e^0.5 = 1.65), given the other features. Features with a coefficient of exactly 0 were removed by the Lasso.
+
+```{r lasso-coefficients}
+lasso_coef <- lasso_models$B$final %>%
+  extract_fit_parsnip() %>%
+  tidy() %>%
+  filter(term != "(Intercept)") %>%
+  left_join(lab_info %>% select(variable, label), by = c("term" = "variable")) %>%
+  mutate(label = coalesce(label, term))
+
+c(features_total = nrow(lasso_coef), features_kept = sum(lasso_coef$estimate != 0))
+
+top_lasso <- lasso_coef %>%
+  filter(estimate != 0) %>%
+  slice_max(abs(estimate), n = 15)
+top_lasso %>% transmute(term, label, coefficient = round(estimate, 3))
+```
+
+**Careful with the interpretation of individual coefficients.** Many laboratory features are strongly correlated (e.g. total folate and its forms, neutrophil % and lymphocyte %, ALT and AST). When features are correlated, the Lasso often keeps one and shrinks the others, or gives them opposite signs, so that together they describe the same signal. A single coefficient is therefore a contribution *given all other features*, not the overall association of that marker with obesity (that was the question of part 3). A typical example is ALT (positive) together with AST (negative): together they express a high ALT/AST ratio, a known marker of fatty liver.
+
+## Random forest: permutation importance (model B)
+
+The permutation importance of a feature is the loss of prediction accuracy when the values of that feature are randomly shuffled (calculated on the out-of-bag samples of the **training** data, not on the test set). A high value means that the model relies heavily on that feature.
+
+```{r rf-importance}
+rf_importance <- rf_models$B$final %>%
+  extract_fit_engine() %>%
+  pluck("variable.importance") %>%
+  enframe(name = "term", value = "importance") %>%
+  left_join(lab_info %>% select(variable, label), by = c("term" = "variable")) %>%
+  mutate(label = coalesce(label, term)) %>%
+  arrange(desc(importance))
+
+top_rf <- rf_importance %>% slice_head(n = 15)
+top_rf %>% mutate(importance = signif(importance, 3))
+```
+
+# Step 4.8: visualisations and comparison with part 3
+
+*What: ROC curves of all models, the most important features, and a comparison with the results of part 3. Why: to show the difference in performance, and whether statistics and machine learning point to the same markers.*
+
+## ROC curves (test set)
+
+```{r roc-curves}
+roc_plot <- test_pred %>%
+  group_by(model) %>%
+  roc_curve(truth = obese, .pred_obese) %>%
+  ggplot(aes(x = 1 - specificity, y = sensitivity, colour = model)) +
+  geom_abline(linetype = "dashed", colour = "grey60") +
+  geom_path(linewidth = 0.7) +
+  coord_equal() +
+  scale_colour_manual(values = c("grey40", "#08519C", "#6BAED6", "#9ECAE1",
+                                 "#A50F15", "#FB6A4A", "#FCAE91")) +
+  labs(x = "1 - specificity (false positive rate)", y = "Sensitivity (true positive rate)",
+       colour = NULL, title = "ROC curves on the test set")
+roc_plot
+
+ggsave(file.path(output_dir, "fig_part4_roc.png"), roc_plot, width = 8, height = 5.5, dpi = 300)
+```
+
+## Most important features of both algorithms
+
+```{r importance-plots, fig.height = 6}
+p_lasso <- top_lasso %>%
+  mutate(label = str_trunc(label, 35), label = fct_reorder(label, abs(estimate)),
+         direction = if_else(estimate > 0, "higher in obesity", "lower in obesity")) %>%
+  ggplot(aes(x = estimate, y = label, fill = direction)) +
+  geom_col() +
+  scale_fill_manual(values = c("higher in obesity" = "#E6550D", "lower in obesity" = "#3182BD")) +
+  labs(x = "Lasso coefficient (standardised)", y = NULL, fill = NULL, title = "Lasso (model B)") +
+  theme(legend.position = "bottom")
+
+p_rf <- top_rf %>%
+  mutate(label = str_trunc(label, 35), label = fct_reorder(label, importance)) %>%
+  ggplot(aes(x = importance, y = label)) +
+  geom_col(fill = "grey40") +
+  labs(x = "Permutation importance", y = NULL, title = "Random forest (model B)")
+
+importance_plot <- ggpubr::ggarrange(p_lasso, p_rf, ncol = 2)
+importance_plot
+ggsave(file.path(output_dir, "fig_part4_importance.png"), importance_plot, width = 12, height = 6, dpi = 300)
+```
+
+## Comparison with part 3
+
+For the 20 markers of part 3, we put the result of part 3 (adjusted % difference, BH-significant or not) next to their role in the machine learning models. This comparison is done **afterwards** and was not used to build the models.
+
+```{r compare-part3}
+part3 <- read_csv(file.path(output_dir, "table_part3_results.csv"))
+
+part3 %>%
+  transmute(variable, marker, part3_pct_diff = round(pct_diff, 1),
+            part3_significant = p_bh < 0.05) %>%
+  left_join(lasso_coef %>% transmute(variable = term, lasso_coef = round(estimate, 3)), by = "variable") %>%
+  left_join(rf_importance %>% mutate(rf_rank = row_number()) %>% select(variable = term, rf_rank),
+            by = "variable") %>%
+  arrange(rf_rank)
+```
+
+**How to read this table.** Part 3 asks whether a marker differs between obese and non-obese adults *on its own* (adjusted for confounders). Machine learning asks how much a marker adds *on top of all other markers*. A marker can therefore be strongly significant in part 3 but have a small Lasso coefficient if its information is already provided by a correlated marker (e.g. glucose next to HbA1c). Markers that score high in both approaches (significant with a large effect in part 3 *and* high in the random forest ranking) are the most robust signals of obesity in the blood. In a test run of this pipeline, these were mainly CRP, SHBG, uric acid, HDL, GGT and triglycerides; check after knitting whether this holds for your run.
+
+```{r save-results}
+write_csv(test_auc, file.path(output_dir, "table_part4_test_auc.csv"))
+write_csv(auc_comparisons, file.path(output_dir, "table_part4_auc_comparisons.csv"))
+write_csv(lasso_coef %>% filter(estimate != 0) %>% arrange(desc(abs(estimate))),
+          file.path(output_dir, "table_part4_lasso_coefficients.csv"))
+write_csv(rf_importance, file.path(output_dir, "table_part4_rf_importance.csv"))
+```
+
+# Step 4.9: interpretation and conclusion
+
+*What: answer the research question and judge whether the model is "good enough". Why: the assignment asks for "useful insights".*
+
+**Answer to the research question.** Without blood markers, age, sex and cotinine predict obesity hardly better than chance (test AUC `r auc_of("A: base (logistic)")`). Adding the 101 laboratory features raises the test AUC to `r auc_of("B: all (Lasso)")` with the Lasso and `r auc_of("B: all (random forest)")` with the random forest. The DeLong test of model B versus model A gives p = `r signif(auc_comparisons$p_value[1], 3)`. **H3 is therefore accepted**: the blood profile contains substantial information about obesity.
+
+**Which algorithm?** The Lasso reaches a test AUC of `r auc_of("B: all (Lasso)")` and the random forest `r auc_of("B: all (random forest)")` (DeLong p = `r signif(auc_comparisons$p_value[4], 3)`). The random forest does not do better than the Lasso, so the relation between the (transformed) blood markers and obesity is mostly additive and linear; the extra flexibility of the random forest does not add much. Because the Lasso is also easier to interpret, it is our preferred model.
+
+**Which systems contribute?** Leaving out the 12 inflammation markers (model C, AUC `r auc_of("C: no inflammation (Lasso)")`) or the 10 metabolic markers (model D, AUC `r auc_of("D: no metabolic (Lasso)")`) lowers the AUC only slightly compared with model B (`r auc_of("B: all (Lasso)")`; see the DeLong p-values in step 4.6). This shows that the information about obesity is spread over many systems: when one group of markers is removed, correlated markers from other systems (e.g. SHBG, sex hormones, albumin, fatty acids) take over part of their role. No single system is indispensable, which is consistent with part 3, where 16 of 20 markers in all systems differed between obese and non-obese adults.
+
+**Is the model "good enough"?** An AUC of `r auc_of("B: all (Lasso)")` means that in about `r round(auc_of("B: all (Lasso)") * 100)`% of random pairs of an obese and a non-obese person, the obese person gets the higher predicted probability. This is a good discrimination for a biological question, but the model has **no clinical use for diagnosing obesity**: measuring height and weight is cheaper, faster and exact. The value of the model lies in what it shows: obesity leaves a clear, multi-system fingerprint in the blood (inflammation, lipids, liver, hormones), in line with parts 2 and 3. A model like this could be useful in other settings, e.g. to study people whose blood profile is "more obese" than their BMI suggests (metabolically unhealthy normal weight).
+
+**Limitations.**
+
+- **One random split:** the test AUC depends somewhat on which participants end up in the test set; the 95% CI shows this uncertainty, and the close agreement with the cross-validated AUC is reassuring.
+- **Threshold 0.5:** sensitivity and specificity depend on the threshold; a different threshold would trade one for the other. We did not optimise it, to avoid using the test set.
+- **Correlated features:** individual Lasso coefficients and random forest importances are unstable when features are correlated; conclusions should be drawn at the level of systems rather than single markers.
+- **Household members:** NHANES sometimes includes several members of the same household. If they share diet and lifestyle and end up in both the training and the test set, the test AUC could be slightly optimistic. Our data contain no household identifier to prevent this.
+- **External validity:** the model was trained and tested on NHANES 2021–2023 only, without survey weights; its performance in other populations is unknown.
+- **Cross-sectional data:** the model predicts current obesity from current blood values; it does not show that these markers cause obesity or predict future obesity.
